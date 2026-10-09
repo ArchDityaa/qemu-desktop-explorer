@@ -72,7 +72,7 @@ jobs:
       # pergantian langkah. Watchdog me-restart layanan jika mati.
       - name: Boot VM, buka tunnel, pertahankan job
         run: |
-          QEMU_CMD='sudo qemu-system-x86_64 -machine accel=kvm -cpu host -m 4096 -smp 2 -nic user,model=virtio-net-pci,hostfwd=tcp::5900-:5900 -drive file=debian.qcow2,if=virtio,format=qcow2 -cdrom seed.iso -device virtio-vga -daemonize'
+          QEMU_CMD='sudo qemu-system-x86_64 -machine accel=kvm -cpu host -m 4096 -smp 2 -nic user,model=virtio-net-pci,hostfwd=tcp::5900-:5900 -drive file=debian.qcow2,if=virtio,format=qcow2 -cdrom seed.iso -device virtio-vga -display none -daemonize'
           WS_CMD='websockify --web /usr/share/novnc 6080 localhost:5900'
 
           echo "### Boot VM"
