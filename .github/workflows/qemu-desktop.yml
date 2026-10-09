@@ -3,6 +3,9 @@ name: QEMU Desktop Explorer
 # Menjalankan VM Linux (Debian 12 + XFCE) via QEMU pada GitHub runner
 # (runner punya /dev/kvm = akselerasi penuh), lalu mendesainnya ke
 # browser via noVNC + tunnel Cloudflare (tanpa perlu akun).
+#
+# Arsitektur VNC: x11vnc di dalam guest (dengan password VNC asli)
+# -> hostfwd QEMU ke port 5900 host -> websockify (6080) -> cloudflared.
 
 on:
   workflow_dispatch: # trigger manual dari tab Actions
@@ -50,45 +53,62 @@ jobs:
           packages:
             - xfce4
             - lightdm
+            - x11vnc
           runcmd:
             - usermod -aG autologin demo
             - mkdir -p /etc/lightdm/lightdm.conf.d
             - printf '[Seat:*]\nautologin-user=demo\nautologin-user-timeout=0\nautologin-session=xfce\n' > /etc/lightdm/lightdm.conf.d/99-autologin.conf
             - systemctl enable lightdm
+            - x11vnc -storepasswd demo123 /etc/x11vnc.pass
+            - printf '[Unit]\nDescription=x11vnc untuk display :0\nAfter=display-manager.service\n[Service]\nExecStart=/usr/bin/x11vnc -display :0 -auth guess -forever -shared -rfbauth /etc/x11vnc.pass\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/x11vnc.service
+            - systemctl enable x11vnc.service
           EOF
           cloud-localds seed.iso user-data meta-data
           # User VM: demo / demo123 (login otomatis XFCE)
+          # Password VNC: demo123
 
       # Semua layanan dijalankan & dipertahankan dalam SATU langkah yang
       # tidak pernah berakhir, sehingga tidak ada proses yang dibunuh saat
       # pergantian langkah. Watchdog me-restart layanan jika mati.
       - name: Boot VM, buka tunnel, pertahankan job
         run: |
-          QEMU_CMD='sudo qemu-system-x86_64 -machine accel=kvm -cpu host -m 4096 -smp 2 -drive file=debian.qcow2,if=virtio,format=qcow2 -cdrom seed.iso -device virtio-vga -vnc :0 -daemonize'
-          WS_CMD='websockify --password demo123 --web /usr/share/novnc 6080 localhost:5900'
+          QEMU_CMD='sudo qemu-system-x86_64 -machine accel=kvm -cpu host -m 4096 -smp 2 -nic user,model=virtio-net-pci,hostfwd=tcp::5900-:5900 -drive file=debian.qcow2,if=virtio,format=qcow2 -cdrom seed.iso -device virtio-vga -daemonize'
+          WS_CMD='websockify --web /usr/share/novnc 6080 localhost:5900'
 
           echo "### Boot VM"
           $QEMU_CMD
-          echo "Menunggu VNC aktif..."
-          for i in $(seq 1 30); do
-            if timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5900' 2>/dev/null; then
-              echo "VNC port terbuka"
+
+          echo "Menunggu x11vnc aktif di dalam guest (tanda desktop siap)..."
+          READY=0
+          for i in $(seq 1 60); do
+            BANNER=$(timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5900; head -c 11 <&3' 2>/dev/null || true)
+            if echo "$BANNER" | grep -q RFB; then
+              echo "x11vnc AKTIF (banner: $BANNER) - desktop siap"
+              READY=1
               break
             fi
-            sleep 5
+            sleep 10
           done
-          echo "Memberi waktu ~90 detik agar XFCE selesai boot..."
-          sleep 90
+          if [ "$READY" -ne 1 ]; then
+            echo "::warning::x11vnc belum aktif setelah 10 menit; tunnel tetap dibuka"
+          fi
 
-          echo "### Mulai websockify (noVNC bridge)"
+          echo "### Mulai websockify (bridge noVNC -> VNC)"
           setsid nohup $WS_CMD > ws.log 2>&1 < /dev/null &
           sleep 3
           echo "--- ws.log ---"; cat ws.log; echo "--- akhir ws.log ---"
 
           echo "### Watchdog (me-restart layanan jika mati)"
           while true; do
-            pgrep -x websockify >/dev/null || { echo "$(date -u) websockify mati, restart..." >> watchdog.log; setsid nohup $WS_CMD > ws.log 2>&1 < /dev/null &; }
-            pgrep -x qemu-system-x86_64 >/dev/null || { echo "$(date -u) QEMU mati, restart VM..." >> watchdog.log; $QEMU_CMD; sleep 100; }
+            if ! pgrep -x websockify >/dev/null; then
+              echo "$(date -u) websockify mati, restart..." >> watchdog.log
+              setsid nohup $WS_CMD > ws.log 2>&1 < /dev/null &
+            fi
+            if ! pgrep -x qemu-system-x86_64 >/dev/null; then
+              echo "$(date -u) QEMU mati, restart VM..." >> watchdog.log
+              $QEMU_CMD
+              sleep 100
+            fi
             sleep 10
           done &
 
@@ -112,13 +132,14 @@ jobs:
           echo "### Health check"
           curl -s -o /dev/null -w "websockify localhost:6080 -> HTTP %{http_code}\n" http://localhost:6080/ || true
           pgrep -a qemu-system-x86_64 || echo "QEMU TIDAK AKTIF"
-          pgrep -a websockify || echo "WEBSOCKIFY TIDAK AKTIF"
+          pgrep -x websockify || echo "WEBSOCKIFY TIDAK AKTIF"
 
           FULL="${URL}?autoconnect=true&password=demo123"
           echo "=============================================="
           echo "BUKA URL INI DI BROWSER ANDA:"
           echo "$FULL"
           echo "Login VM: demo / demo123 (autologin aktif)"
+          echo "Password VNC: demo123"
           echo "=============================================="
           echo "$FULL" > vnc_url.txt
           echo "**noVNC URL:** $FULL" >> "$GITHUB_STEP_SUMMARY"
