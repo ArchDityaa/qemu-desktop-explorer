@@ -31,7 +31,6 @@ jobs:
           qemu-img resize debian.qcow2 16G
           qemu-img info debian.qcow2 | grep -q 'file format: qcow2' || {
             echo "::error::Download gagal - file bukan qcow2"
-            qemu-img info debian.qcow2
             exit 1
           }
           cat > meta-data <<'EOF'
@@ -60,16 +59,16 @@ jobs:
           cloud-localds seed.iso user-data meta-data
           # User VM: demo / demo123 (login otomatis XFCE)
 
-      - name: Boot VM (KVM)
+      # Semua layanan dijalankan & dipertahankan dalam SATU langkah yang
+      # tidak pernah berakhir, sehingga tidak ada proses yang dibunuh saat
+      # pergantian langkah. Watchdog me-restart layanan jika mati.
+      - name: Boot VM, buka tunnel, pertahankan job
         run: |
-          sudo qemu-system-x86_64 \
-            -machine accel=kvm -cpu host \
-            -m 4096 -smp 2 \
-            -drive file=debian.qcow2,if=virtio,format=qcow2 \
-            -cdrom seed.iso \
-            -device virtio-vga \
-            -vnc :0 \
-            -daemonize
+          QEMU_CMD='sudo qemu-system-x86_64 -machine accel=kvm -cpu host -m 4096 -smp 2 -drive file=debian.qcow2,if=virtio,format=qcow2 -cdrom seed.iso -device virtio-vga -vnc :0 -daemonize'
+          WS_CMD='websockify --password demo123 --web /usr/share/novnc 6080 localhost:5900'
+
+          echo "### Boot VM"
+          $QEMU_CMD
           echo "Menunggu VNC aktif..."
           for i in $(seq 1 30); do
             if timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5900' 2>/dev/null; then
@@ -81,12 +80,22 @@ jobs:
           echo "Memberi waktu ~90 detik agar XFCE selesai boot..."
           sleep 90
 
-      - name: Ekspos desktop lewat tunnel Cloudflare
-        run: |
-          nohup websockify --password demo123 --web /usr/share/novnc 6080 localhost:5900 > ws.log 2>&1 &
+          echo "### Mulai websockify (noVNC bridge)"
+          setsid nohup $WS_CMD > ws.log 2>&1 < /dev/null &
+          sleep 3
+          echo "--- ws.log ---"; cat ws.log; echo "--- akhir ws.log ---"
+
+          echo "### Watchdog (me-restart layanan jika mati)"
+          while true; do
+            pgrep -x websockify >/dev/null || { echo "$(date -u) websockify mati, restart..." >> watchdog.log; setsid nohup $WS_CMD > ws.log 2>&1 < /dev/null &; }
+            pgrep -x qemu-system-x86_64 >/dev/null || { echo "$(date -u) QEMU mati, restart VM..." >> watchdog.log; $QEMU_CMD; sleep 100; }
+            sleep 10
+          done &
+
+          echo "### Mulai tunnel Cloudflare"
           curl -sL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
           chmod +x cloudflared
-          nohup ./cloudflared tunnel --url http://localhost:6080 > cf.log 2>&1 &
+          setsid nohup ./cloudflared tunnel --url http://localhost:6080 > cf.log 2>&1 < /dev/null &
           echo "Menunggu tunnel aktif..."
           URL=""
           for i in $(seq 1 20); do
@@ -95,27 +104,28 @@ jobs:
             sleep 3
           done
           if [ -z "$URL" ]; then
-            echo "::error::Tunnel gagal aktif. Lihat log cf.log."
+            echo "::error::Tunnel gagal aktif."
             cat cf.log
             exit 1
           fi
+
+          echo "### Health check"
+          curl -s -o /dev/null -w "websockify localhost:6080 -> HTTP %{http_code}\n" http://localhost:6080/ || true
+          pgrep -a qemu-system-x86_64 || echo "QEMU TIDAK AKTIF"
+          pgrep -a websockify || echo "WEBSOCKIFY TIDAK AKTIF"
+
           FULL="${URL}?autoconnect=true&password=demo123"
           echo "=============================================="
           echo "BUKA URL INI DI BROWSER ANDA:"
           echo "$FULL"
           echo "Login VM: demo / demo123 (autologin aktif)"
           echo "=============================================="
-          echo "**noVNC URL:** $FULL" >> "$GITHUB_STEP_SUMMARY"
           echo "$FULL" > vnc_url.txt
+          echo "**noVNC URL:** $FULL" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Simpan URL sebagai artifact (backup)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: vnc-url
-          path: vnc_url.txt
+          echo "### Upload artifact vnc-url via API"
+          zip vnc.zip vnc_url.txt
+          curl -sS -X POST -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Content-Type: application/zip" --data-binary @vnc.zip "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts?name=vnc-url" || echo "Upload artifact gagal (tidak fatal)"
 
-      - name: Pertahankan job tetap hidup
-        run: sleep infinity
-        # Job otomatis mati setelah 6 jam, atau cancel manual saat selesai.
-        # VM & disk otomatis dihapus saat job berakhir.
+          echo "Job dipertahankan sampai 6 jam atau Anda cancel dari tab Actions."
+          sleep infinity
