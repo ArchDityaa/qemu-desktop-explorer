@@ -26,8 +26,14 @@ jobs:
 
       - name: Siapkan disk & cloud-init
         run: |
-          curl -sL -o debian.qcow2 https://cdimage.debian.org/cdimage/openstack/current-12/debian-12-genericcloud-amd64.qcow2
+          curl -fSL -o debian.qcow2 https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2
+          ls -lh debian.qcow2
           qemu-img resize debian.qcow2 16G
+          qemu-img info debian.qcow2 | grep -q 'file format: qcow2' || {
+            echo "::error::Download gagal - file bukan qcow2"
+            qemu-img info debian.qcow2
+            exit 1
+          }
           cat > meta-data <<'EOF'
           instance-id: qemu-desktop
           local-hostname: qemu-desktop
@@ -59,7 +65,7 @@ jobs:
           sudo qemu-system-x86_64 \
             -machine accel=kvm -cpu host \
             -m 4096 -smp 2 \
-            -drive file=debian.qcow2,if=virtio \
+            -drive file=debian.qcow2,if=virtio,format=qcow2 \
             -cdrom seed.iso \
             -device virtio-vga \
             -vnc :0 \
