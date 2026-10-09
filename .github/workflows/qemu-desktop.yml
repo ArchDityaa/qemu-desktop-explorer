@@ -29,7 +29,7 @@ jobs:
 
       - name: Siapkan disk & cloud-init
         run: |
-          curl -fSL -o debian.qcow2 https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2
+          curl -fSL --max-time 300 --retry 3 -o debian.qcow2 https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2
           ls -lh debian.qcow2
           qemu-img resize debian.qcow2 16G
           qemu-img info debian.qcow2 | grep -q 'file format: qcow2' || {
@@ -113,7 +113,7 @@ jobs:
           done &
 
           echo "### Mulai tunnel Cloudflare"
-          curl -sL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
+          curl -sSL --max-time 180 --retry 3 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
           chmod +x cloudflared
           setsid nohup ./cloudflared tunnel --url http://localhost:6080 > cf.log 2>&1 < /dev/null &
           echo "Menunggu tunnel aktif..."
@@ -146,7 +146,17 @@ jobs:
 
           echo "### Upload artifact vnc-url via API"
           zip vnc.zip vnc_url.txt
-          curl -sS -X POST -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Content-Type: application/zip" --data-binary @vnc.zip "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts?name=vnc-url" || echo "Upload artifact gagal (tidak fatal)"
+          UPLOADED=0
+          for attempt in 1 2 3; do
+            if curl -sS --max-time 60 -X POST -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Content-Type: application/zip" --data-binary @vnc.zip "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts?name=vnc-url"; then
+              echo "Artifact vnc-url ter-upload (percobaan $attempt)"
+              UPLOADED=1
+              break
+            fi
+            echo "Upload artifact percobaan $attempt gagal"
+            sleep 5
+          done
+          [ "$UPLOADED" -ne 1 ] && echo "Upload artifact gagal setelah 3 percobaan (tidak fatal)"
 
           echo "Job dipertahankan sampai 6 jam atau Anda cancel dari tab Actions."
           sleep infinity
