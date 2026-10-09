@@ -1,0 +1,115 @@
+name: QEMU Desktop Explorer
+
+# Menjalankan VM Linux (Debian 12 + XFCE) via QEMU pada GitHub runner
+# (runner punya /dev/kvm = akselerasi penuh), lalu mendesainnya ke
+# browser via noVNC + tunnel Cloudflare (tanpa perlu akun).
+
+on:
+  workflow_dispatch: # trigger manual dari tab Actions
+
+jobs:
+  desktop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360 # batas maksimal job GitHub runner = 6 jam
+    steps:
+      - name: Pastikan KVM tersedia
+        run: ls -l /dev/kvm
+        # Jika langkah ini GAGAL, ganti `-machine accel=kvm -cpu host`
+        # pada langkah "Boot VM" menjadi `-machine accel=tcg`
+        # (software rendering — jauh lebih lambat tapi tetap jalan).
+
+      - name: Install QEMU & noVNC
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils novnc websockify cloud-image-utils
+          # QEMU dari apt (bukan build dari source qemu/qemu)
+
+      - name: Siapkan disk & cloud-init
+        run: |
+          curl -sL -o debian.qcow2 https://cdimage.debian.org/cdimage/openstack/current-12/debian-12-genericcloud-amd64.qcow2
+          qemu-img resize debian.qcow2 16G
+          cat > meta-data <<'EOF'
+          instance-id: qemu-desktop
+          local-hostname: qemu-desktop
+          EOF
+          cat > user-data <<'EOF'
+          #cloud-config
+          users:
+            - name: demo
+              lock_passwd: false
+              plain_text_passwd: demo123
+              sudo: ALL=(ALL) NOPASSWD:ALL
+              shell: /bin/bash
+          chpasswd:
+            expire: false
+          packages:
+            - xfce4
+            - lightdm
+          runcmd:
+            - usermod -aG autologin demo
+            - mkdir -p /etc/lightdm/lightdm.conf.d
+            - printf '[Seat:*]\nautologin-user=demo\nautologin-user-timeout=0\nautologin-session=xfce\n' > /etc/lightdm/lightdm.conf.d/99-autologin.conf
+            - systemctl enable lightdm
+          EOF
+          cloud-localds seed.iso user-data meta-data
+          # User VM: demo / demo123 (login otomatis XFCE)
+
+      - name: Boot VM (KVM)
+        run: |
+          sudo qemu-system-x86_64 \
+            -machine accel=kvm -cpu host \
+            -m 4096 -smp 2 \
+            -drive file=debian.qcow2,if=virtio \
+            -cdrom seed.iso \
+            -device virtio-vga \
+            -vnc :0 \
+            -daemonize
+          echo "Menunggu VNC aktif..."
+          for i in $(seq 1 30); do
+            if timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5900' 2>/dev/null; then
+              echo "VNC port terbuka"
+              break
+            fi
+            sleep 5
+          done
+          echo "Memberi waktu ~90 detik agar XFCE selesai boot..."
+          sleep 90
+
+      - name: Ekspos desktop lewat tunnel Cloudflare
+        run: |
+          nohup websockify --password demo123 --web /usr/share/novnc 6080 localhost:5900 > ws.log 2>&1 &
+          curl -sL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
+          chmod +x cloudflared
+          nohup ./cloudflared tunnel --url http://localhost:6080 > cf.log 2>&1 &
+          echo "Menunggu tunnel aktif..."
+          URL=""
+          for i in $(seq 1 20); do
+            URL=$(grep -o 'https://[^ ]*\.trycloudflare\.com' cf.log | head -1)
+            [ -n "$URL" ] && break
+            sleep 3
+          done
+          if [ -z "$URL" ]; then
+            echo "::error::Tunnel gagal aktif. Lihat log cf.log."
+            cat cf.log
+            exit 1
+          fi
+          FULL="${URL}?autoconnect=true&password=demo123"
+          echo "=============================================="
+          echo "BUKA URL INI DI BROWSER ANDA:"
+          echo "$FULL"
+          echo "Login VM: demo / demo123 (autologin aktif)"
+          echo "=============================================="
+          echo "**noVNC URL:** $FULL" >> "$GITHUB_STEP_SUMMARY"
+          echo "$FULL" > vnc_url.txt
+
+      - name: Simpan URL sebagai artifact (backup)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vnc-url
+          path: vnc_url.txt
+
+      - name: Pertahankan job tetap hidup
+        run: sleep infinity
+        # Job otomatis mati setelah 6 jam, atau cancel manual saat selesai.
+        # VM & disk otomatis dihapus saat job berakhir.
