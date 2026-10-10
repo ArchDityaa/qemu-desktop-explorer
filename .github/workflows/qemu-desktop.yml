@@ -14,6 +14,8 @@ jobs:
   desktop:
     runs-on: ubuntu-latest
     timeout-minutes: 360 # batas maksimal job GitHub runner = 6 jam
+    permissions:
+      contents: write # menyimpan file vnc-url.txt ke repo via Contents API
     steps:
       - name: Pastikan KVM tersedia
         run: ls -l /dev/kvm
@@ -59,8 +61,13 @@ jobs:
             - mkdir -p /etc/lightdm/lightdm.conf.d
             - printf '[Seat:*]\nautologin-user=demo\nautologin-user-timeout=0\nautologin-session=xfce\n' > /etc/lightdm/lightdm.conf.d/99-autologin.conf
             - systemctl enable lightdm
+            # image cloud Debian default ke multi-user.target -> wajib diubah
+            # agar lightdm (display :0) benar-benar jalan, lalu x11vnc bisa
+            # terhubung ke display tersebut.
+            - systemctl set-default graphical.target
+            - systemctl start lightdm
             - x11vnc -storepasswd demo123 /etc/x11vnc.pass
-            - printf '[Unit]\nDescription=x11vnc untuk display :0\nAfter=display-manager.service\n[Service]\nExecStart=/usr/bin/x11vnc -display :0 -auth guess -forever -shared -rfbauth /etc/x11vnc.pass\n[Install]\nWantedBy=multi-user.target\n' > /etc/systemd/system/x11vnc.service
+            - printf '[Unit]\nDescription=x11vnc untuk display :0\nAfter=display-manager.service\n[Service]\nExecStart=/usr/bin/x11vnc -display :0 -auth guess -forever -shared -rfbauth /etc/x11vnc.pass\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=graphical.target\n' > /etc/systemd/system/x11vnc.service
             - systemctl enable x11vnc.service
           EOF
           cloud-localds seed.iso user-data meta-data
@@ -72,7 +79,7 @@ jobs:
       # pergantian langkah. Watchdog me-restart layanan jika mati.
       - name: Boot VM, buka tunnel, pertahankan job
         run: |
-          QEMU_CMD='sudo qemu-system-x86_64 -machine accel=kvm -cpu host -m 4096 -smp 2 -nic user,model=virtio-net-pci,hostfwd=tcp::5900-:5900 -drive file=debian.qcow2,if=virtio,format=qcow2 -cdrom seed.iso -device virtio-vga -display none -daemonize'
+          QEMU_CMD='sudo qemu-system-x86_64 -machine accel=kvm -cpu host -m 4096 -smp 2 -nic user,model=virtio-net-pci,hostfwd=tcp::5900-:5900 -drive file=debian.qcow2,if=virtio,format=qcow2 -cdrom seed.iso -device virtio-vga -display none -serial file:serial.log -daemonize'
           WS_CMD='websockify --web /usr/share/novnc 6080 localhost:5900'
 
           echo "### Boot VM"
@@ -80,17 +87,17 @@ jobs:
 
           echo "Menunggu x11vnc aktif di dalam guest (tanda desktop siap)..."
           READY=0
-          for i in $(seq 1 60); do
+          for i in $(seq 1 100); do
             BANNER=$(timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/5900; head -c 11 <&3' 2>/dev/null || true)
             if echo "$BANNER" | grep -q RFB; then
               echo "x11vnc AKTIF (banner: $BANNER) - desktop siap"
               READY=1
               break
             fi
-            sleep 10
+            sleep 5
           done
           if [ "$READY" -ne 1 ]; then
-            echo "::warning::x11vnc belum aktif setelah 10 menit; tunnel tetap dibuka"
+            echo "::warning::x11vnc belum aktif setelah 12 menit; tunnel tetap dibuka"
           fi
 
           echo "### Mulai websockify (bridge noVNC -> VNC)"
@@ -104,7 +111,7 @@ jobs:
               echo "$(date -u) websockify mati, restart..." >> watchdog.log
               setsid nohup $WS_CMD > ws.log 2>&1 < /dev/null &
             fi
-            if ! pgrep -x qemu-system-x86_64 >/dev/null; then
+            if ! pgrep -f qemu-system-x86_64 >/dev/null; then
               echo "$(date -u) QEMU mati, restart VM..." >> watchdog.log
               $QEMU_CMD
               sleep 100
@@ -129,11 +136,6 @@ jobs:
             exit 1
           fi
 
-          echo "### Health check"
-          curl -s -o /dev/null -w "websockify localhost:6080 -> HTTP %{http_code}\n" http://localhost:6080/ || true
-          pgrep -a qemu-system-x86_64 || echo "QEMU TIDAK AKTIF"
-          pgrep -x websockify || echo "WEBSOCKIFY TIDAK AKTIF"
-
           FULL="${URL}?autoconnect=true&password=demo123"
           echo "=============================================="
           echo "BUKA URL INI DI BROWSER ANDA:"
@@ -144,19 +146,30 @@ jobs:
           echo "$FULL" > vnc_url.txt
           echo "**noVNC URL:** $FULL" >> "$GITHUB_STEP_SUMMARY"
 
-          echo "### Upload artifact vnc-url via API"
-          zip vnc.zip vnc_url.txt
-          UPLOADED=0
+          echo "### Simpan URL ke repo (file vnc-url.txt via Contents API)"
+          SHA=$(curl -sS --max-time 30 -H "Authorization: Bearer ${GITHUB_TOKEN}" "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/vnc-url.txt" | python3 -c "import sys,json; print(json.load(sys.stdin).get('sha',''))" 2>/dev/null || true)
+          EXTRA=""
+          if [ -n "$SHA" ]; then EXTRA=", \"sha\": \"$SHA\""; fi
+          B64=$(base64 -w0 vnc_url.txt)
+          SAVED=0
           for attempt in 1 2 3; do
-            if curl -sS --max-time 60 -X POST -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Content-Type: application/zip" --data-binary @vnc.zip "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/artifacts?name=vnc-url"; then
-              echo "Artifact vnc-url ter-upload (percobaan $attempt)"
-              UPLOADED=1
+            RESP=$(curl -sS --max-time 60 -X PUT -H "Authorization: Bearer ${GITHUB_TOKEN}" -H "Content-Type: application/json" --data "{\"message\": \"update vnc url\", \"content\": \"$B64\"$EXTRA}" "https://api.github.com/repos/${GITHUB_REPOSITORY}/contents/vnc-url.txt")
+            if echo "$RESP" | grep -q '"content"'; then
+              echo "URL tersimpan di repo sebagai vnc-url.txt (percobaan $attempt)"
+              SAVED=1
               break
             fi
-            echo "Upload artifact percobaan $attempt gagal"
+            echo "Simpan URL percobaan $attempt gagal: $RESP"
             sleep 5
           done
-          [ "$UPLOADED" -ne 1 ] && echo "Upload artifact gagal setelah 3 percobaan (tidak fatal)"
+          [ "$SAVED" -ne 1 ] && echo "Menyimpan URL ke repo gagal (URL tetap ada di log & summary)"
+
+          echo "### Health check & diagnostik"
+          curl -s --max-time 10 -o /dev/null -w "websockify localhost:6080 -> HTTP %{http_code}\n" http://localhost:6080/ || true
+          pgrep -f qemu-system-x86_64 >/dev/null && echo "QEMU AKTIF" || echo "QEMU TIDAK AKTIF"
+          pgrep -x websockify >/dev/null && echo "WEBSOCKIFY AKTIF" || echo "WEBSOCKIFY TIDAK AKTIF"
+          echo "--- serial.log (boot guest, 30 baris terakhir) ---"
+          tail -n 30 serial.log 2>/dev/null || echo "(serial.log kosong)"
 
           echo "Job dipertahankan sampai 6 jam atau Anda cancel dari tab Actions."
           sleep infinity

@@ -8,10 +8,13 @@ Cloudflare gratis.
 ## Cara pakai
 
 1. Buka tab **Actions** di repo ini → pilih **QEMU Desktop Explorer** → **Run workflow**.
-2. Tunggu hingga langkah **"Ekspos desktop lewat tunnel Cloudflare"** selesai
-   (total ±5–8 menit: apt install, unduh image 600 MB, boot VM).
+2. Tunggu hingga langkah **"Boot VM, buka tunnel, pertahankan job"**
+   mencetak URL (total ±5–10 menit: apt install, unduh image 334 MB,
+   boot VM + cloud-init di dalam guest).
 3. Salin URL `https://xxx.trycloudflare.com?autoconnect=true&password=demo123`
-   dari log job, halaman job summary, atau artifact `vnc-url`.
+   dari log job, job summary, atau file `vnc-url.txt` di repo:
+   `gh api repos/ArchDityaa/qemu-desktop-explorer/contents/vnc-url.txt --jq .content`
+   (isi base64 — decode untuk membaca URL-nya).
 4. Buka URL itu di browser → tampilan desktop XFCE muncul dan bisa
    diklik/diketik langsung. Login VM: **demo / demo123** (autologin aktif).
 5. **Cancel job** saat selesai. VM & disk otomatis dihapus saat job berakhir.
@@ -41,5 +44,5 @@ ke internet). Jika butuh klien VNC asli, jalankan port-forward melalui
 ## Referensi
 
 - QEMU: <https://github.com/qemu/qemu>
-- Debian cloud images: <https://cdimage.debian.org/cdimage/openstack/>
+- Debian cloud images: <https://cloud.debian.org/images/cloud/bookworm/latest/>
 - noVNC query params: `?autoconnect=true`, `?autoconnect=true&password=...`
