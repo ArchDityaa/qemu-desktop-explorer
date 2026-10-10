@@ -32,6 +32,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y qemu-system-x86 qemu-utils novnc websockify cloud-image-utils
           # QEMU dari apt (bukan build dari source qemu/qemu)
+          # Ubuntu 24.04: paket novnc hanya punya vnc.html (tanpa
+          # index.html) -> buatkan symlink agar URL root langsung
+          # membuka halaman noVNC.
+          sudo ln -sf vnc.html /usr/share/novnc/index.html
 
       - name: Siapkan disk & cloud-init
         run: |

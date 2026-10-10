@@ -44,6 +44,9 @@ ke internet). Jika butuh klien VNC asli, jalankan port-forward melalui
 - Untuk distro lain: ganti URL qcow2 pada langkah "Siapkan disk &
   cloud-init" (image harus mendukung cloud-init agar autologin &
   package install otomatis bekerja).
+- Ubuntu 24.04 memasang noVNC sebagai `vnc.html` (tanpa
+  `index.html`); workflow membuat symlink `index.html` agar
+  URL root langsung membuka noVNC.
 
 ## Referensi
 
