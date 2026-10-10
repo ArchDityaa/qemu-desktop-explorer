@@ -6,9 +6,13 @@ name: QEMU Desktop Explorer
 #
 # Arsitektur VNC: x11vnc di dalam guest (dengan password VNC asli)
 # -> hostfwd QEMU ke port 5900 host -> websockify (6080) -> cloudflared.
-
-on:
-  workflow_dispatch: # trigger manual dari tab Actions
+#
+# Catatan: image cloud Debian terbaru punya bug GRUB saat di-boot lewat
+# QEMU (Debian bug #1111240) — kernel tidak pernah jalan. Karena itu
+# kernel & initrd diekstrasidari image dan QEMU melakukan boot kernel
+# langsung (-kernel/-initrd), melewati GRUB sama sekali.
+on: # trigger manual dari tab Actions
+  workflow_dispatch:
 
 jobs:
   desktop:
@@ -19,8 +23,8 @@ jobs:
     steps:
       - name: Pastikan KVM tersedia
         run: ls -l /dev/kvm
-        # Jika langkah ini GAGAL, ganti `-machine accel=kvm -cpu host`
-        # pada langkah "Boot VM" menjadi `-machine accel=tcg`
+        # Jika langkah ini GAGAL, edit boot-vm.sh pada langkah "Boot VM":
+        # ganti `-machine accel=kvm -cpu host` menjadi `-machine accel=tcg`
         # (software rendering — jauh lebih lambat tapi tetap jalan).
 
       - name: Install QEMU & noVNC
@@ -38,6 +42,35 @@ jobs:
             echo "::error::Download gagal - file bukan qcow2"
             exit 1
           }
+
+          # ---- Ekstrak kernel & initrd (bypass bug GRUB Debian #1111240) ----
+          sudo mkdir -p /mnt/vmimg
+          BOOT_OK=0
+          if qemu-img convert -O raw debian.qcow2 debian.raw; then
+            LOOP=$(sudo losetup -fP --show debian.raw)
+            if [ -n "$LOOP" ]; then
+              ROOTPART=$(lsblk -ln -o FSTYPE,PATH | awk -v p="${LOOP}p" '$1=="ext4" && index($2,p)==1 {print $2}' | head -1)
+              echo "Partisi root: ${ROOTPART:-tidak ditemukan}"
+              if [ -n "$ROOTPART" ] && sudo mount "$ROOTPART" /mnt/vmimg; then
+                if ls /mnt/vmimg/boot/vmlinuz-* >/dev/null 2>&1 && ls /mnt/vmimg/boot/initrd.img-* >/dev/null 2>&1; then
+                  cp /mnt/vmimg/boot/vmlinuz-* ./vmlinuz
+                  cp /mnt/vmimg/boot/initrd.img-* ./initrd.img
+                  sudo grep -m1 -o 'root=[^ ]*' /mnt/vmimg/boot/grub/grub.cfg > rootflag.txt || echo 'root=LABEL=cloudimg-rootfs' > rootflag.txt
+                  BOOT_OK=1
+                fi
+                sudo umount /mnt/vmimg
+              fi
+              sudo losetup -d "$LOOP"
+            fi
+            rm -f debian.raw
+          fi
+          if [ "$BOOT_OK" -ne 1 ]; then
+            echo "::warning::Ekstrak kernel gagal - boot via GRUB (berisiko terkena bug GRUB Debian)"
+            rm -f vmlinuz initrd.img rootflag.txt
+          fi
+          ls -lh vmlinuz initrd.img 2>/dev/null || true
+          echo "rootflag: $(cat rootflag.txt 2>/dev/null || echo '(kosong)')"
+
           cat > meta-data <<'EOF'
           instance-id: qemu-desktop
           local-hostname: qemu-desktop
@@ -69,6 +102,10 @@ jobs:
             - x11vnc -storepasswd demo123 /etc/x11vnc.pass
             - printf '[Unit]\nDescription=x11vnc untuk display :0\nAfter=display-manager.service\n[Service]\nExecStart=/usr/bin/x11vnc -display :0 -auth guess -forever -shared -rfbauth /etc/x11vnc.pass\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=graphical.target\n' > /etc/systemd/system/x11vnc.service
             - systemctl enable x11vnc.service
+            # enable hanya berlaku untuk boot BERIKUTNYA; start sekarang juga.
+            # Restart=always membuat x11vnc mencoba ulang tiap 5 detik sampai
+            # display :0 (lightdm) benar-benar ada.
+            - systemctl start x11vnc.service
           EOF
           cloud-localds seed.iso user-data meta-data
           # User VM: demo / demo123 (login otomatis XFCE)
@@ -78,12 +115,41 @@ jobs:
       # tidak pernah berakhir, sehingga tidak ada proses yang dibunuh saat
       # pergantian langkah. Watchdog me-restart layanan jika mati.
       - name: Boot VM, buka tunnel, pertahankan job
+        env:
+          # GITHUB_TOKEN TIDAK otomatis menjadi env var di langkah run —
+          # wajib dipetakan eksplisit, kalau tidak curl Contents API
+          # mengirim "Authorization: Bearer " (kosong) -> 401.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          QEMU_CMD='sudo qemu-system-x86_64 -machine accel=kvm -cpu host -m 4096 -smp 2 -nic user,model=virtio-net-pci,hostfwd=tcp::5900-:5900 -drive file=debian.qcow2,if=virtio,format=qcow2 -cdrom seed.iso -device virtio-vga -display none -serial file:serial.log -daemonize'
+          ROOTFLAG=$(cat rootflag.txt 2>/dev/null || echo "root=LABEL=cloudimg-rootfs")
+          if [ -f vmlinuz ] && [ -f initrd.img ]; then
+            KERNEL_LINE="-kernel vmlinuz -initrd initrd.img -append \"${ROOTFLAG} ro console=ttyS0,115200n8\""
+          else
+            KERNEL_LINE=""
+          fi
           WS_CMD='websockify --web /usr/share/novnc 6080 localhost:5900'
 
+          # boot-vm.sh ditulis via heredoc TANPA kutip (EOS) supaya
+          # ${KERNEL_LINE} mengembang; \\ menjadi \ di file hasil.
+          cat > boot-vm.sh <<EOS
+          sudo qemu-system-x86_64 \\
+            -machine accel=kvm -cpu host \\
+            -m 4096 -smp 2 \\
+            -nic user,model=virtio-net-pci,hostfwd=tcp::5900-:5900 \\
+            -drive file=debian.qcow2,if=virtio,format=qcow2 \\
+            -cdrom seed.iso \\
+            -device virtio-vga \\
+            -serial file:serial.log \\
+            -monitor unix:qemu-monitor.sock,server,nowait \\
+            ${KERNEL_LINE} \\
+            -display none \\
+            -daemonize
+          EOS
+          chmod +x boot-vm.sh
+
           echo "### Boot VM"
-          $QEMU_CMD
+          ./boot-vm.sh
+          sudo chmod 666 qemu-monitor.sock 2>/dev/null || true
 
           echo "Menunggu x11vnc aktif di dalam guest (tanda desktop siap)..."
           READY=0
@@ -106,18 +172,24 @@ jobs:
           echo "--- ws.log ---"; cat ws.log; echo "--- akhir ws.log ---"
 
           echo "### Watchdog (me-restart layanan jika mati)"
+          cat > watchdog.sh <<'EOS'
+          #!/bin/bash
           while true; do
             if ! pgrep -x websockify >/dev/null; then
               echo "$(date -u) websockify mati, restart..." >> watchdog.log
-              setsid nohup $WS_CMD > ws.log 2>&1 < /dev/null &
+              setsid nohup websockify --web /usr/share/novnc 6080 localhost:5900 > ws.log 2>&1 < /dev/null &
             fi
             if ! pgrep -f qemu-system-x86_64 >/dev/null; then
               echo "$(date -u) QEMU mati, restart VM..." >> watchdog.log
-              $QEMU_CMD
+              ./boot-vm.sh
+              sudo chmod 666 qemu-monitor.sock 2>/dev/null || true
               sleep 100
             fi
             sleep 10
-          done &
+          done
+          EOS
+          chmod +x watchdog.sh
+          setsid nohup ./watchdog.sh > /dev/null 2>&1 < /dev/null &
 
           echo "### Mulai tunnel Cloudflare"
           curl -sSL --max-time 180 --retry 3 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 -o cloudflared
@@ -168,8 +240,26 @@ jobs:
           curl -s --max-time 10 -o /dev/null -w "websockify localhost:6080 -> HTTP %{http_code}\n" http://localhost:6080/ || true
           pgrep -f qemu-system-x86_64 >/dev/null && echo "QEMU AKTIF" || echo "QEMU TIDAK AKTIF"
           pgrep -x websockify >/dev/null && echo "WEBSOCKIFY AKTIF" || echo "WEBSOCKIFY TIDAK AKTIF"
-          echo "--- serial.log (boot guest, 30 baris terakhir) ---"
-          tail -n 30 serial.log 2>/dev/null || echo "(serial.log kosong)"
+          echo "--- serial.log (boot guest, 40 baris terakhir) ---"
+          tail -n 40 serial.log 2>/dev/null || echo "(serial.log kosong)"
+          echo "--- QEMU monitor: info status / info block ---"
+          python3 - <<'PY' 2>/dev/null || true
+          import socket, time
+          try:
+              s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+              s.connect("qemu-monitor.sock")
+              time.sleep(0.3)
+              s.recv(4096)
+              for cmd in ("info status", "info block"):
+                  s.sendall((cmd + "\n").encode())
+                  time.sleep(0.5)
+                  print(s.recv(65536).decode(errors="replace"))
+              s.close()
+          except Exception as e:
+              print("monitor tidak dapat dihubungi:", e)
+          PY
+          echo "--- watchdog.log ---"
+          tail -n 20 watchdog.log 2>/dev/null || echo "(watchdog.log kosong)"
 
           echo "Job dipertahankan sampai 6 jam atau Anda cancel dari tab Actions."
           sleep infinity

@@ -10,7 +10,7 @@ Cloudflare gratis.
 1. Buka tab **Actions** di repo ini → pilih **QEMU Desktop Explorer** → **Run workflow**.
 2. Tunggu hingga langkah **"Boot VM, buka tunnel, pertahankan job"**
    mencetak URL (total ±5–10 menit: apt install, unduh image 334 MB,
-   boot VM + cloud-init di dalam guest).
+   ekstrak kernel, boot VM + cloud-init di dalam guest).
 3. Salin URL `https://xxx.trycloudflare.com?autoconnect=true&password=demo123`
    dari log job, job summary, atau file `vnc-url.txt` di repo:
    `gh api repos/ArchDityaa/qemu-desktop-explorer/contents/vnc-url.txt --jq .content`
@@ -34,9 +34,13 @@ ke internet). Jika butuh klien VNC asli, jalankan port-forward melalui
   bersifat publik, siapa pun dengan URL + password bisa mengakses VM.
 - VM: 4 GB RAM, 2 vCPU, disk 16 GB. User `demo` punya sudo tanpa password.
 - Batas job: 6 jam. Semua data VM tidak persisten antar-job.
-- Fallback jika `/dev/kvm` tidak tersedia: ganti
-  `-machine accel=kvm -cpu host` menjadi `-machine accel=tcg`
-  (emulator jadi sangat lambat).
+- Fallback jika `/dev/kvm` tidak tersedia: edit `boot-vm.sh`
+  (dibuat oleh langkah "Boot VM") — ganti `-machine accel=kvm -cpu host`
+  menjadi `-machine accel=tcg` (emulator jadi sangat lambat).
+- Image cloud Debian terbaru punya bug GRUB saat di-boot lewat QEMU
+  (Debian bug #1111240). Workflow ini menghindarinya dengan
+  mengekstrak `vmlinuz` + `initrd.img` dari image dan melakukan
+  boot kernel langsung (`-kernel`/`-initrd`), melewati GRUB.
 - Untuk distro lain: ganti URL qcow2 pada langkah "Siapkan disk &
   cloud-init" (image harus mendukung cloud-init agar autologin &
   package install otomatis bekerja).
